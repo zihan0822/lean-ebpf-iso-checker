@@ -1,2 +1,3 @@
 /.lake/
 *.html
+__pycache__/

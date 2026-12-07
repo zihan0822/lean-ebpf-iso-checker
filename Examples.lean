@@ -55,4 +55,14 @@ example : trace (input []) (.put 1 (.lit 2) (.lit 3) readLast) = [entry .write 1
 example : checkIsolation (.branchEq (.reg 0) (.lit 1) .exit .unsupported) probe = .unknown := by decide
 example : checkIsolation (.branchEq (.lit 0) (.lit 1) .unsupported .exit) probe = .verified := by decide
 
+-- Full-word checks also observe high bits that a later narrow spill would discard.
+example : symEval {} (.word .w64 .sub (.lit 0) (.lit 1)) = some (2^64 - 1) := by decide
+example : symEval {} (.word .w64 .add (.lit (2^64 - 1)) (.lit 1)) = some 0 := by decide
+example : symEval {} (.word .w32 .sub (.lit 0) (.lit 1)) = some (2^32 - 1) := by decide
+example : symEval {} (.word .w32 .add (.lit (2^32 - 1)) (.lit 1)) = some 0 := by decide
+
+-- An offset derived from an unconstrained scalar can overlap any packet byte.
+example : checkIsolation (.packetLoad 1 (.word .w32 .add (.reg 4) (.lit 4)) 1 .exit)
+    storeHeader = .possibleConflict := by decide
+
 end Xdp.Examples

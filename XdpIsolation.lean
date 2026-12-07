@@ -16,10 +16,28 @@ structure Event where
   loc : Loc
   deriving DecidableEq, Repr
 
+inductive WordSize where | w32 | w64
+  deriving Repr
+
+def WordSize.modulus : WordSize → Nat
+  | .w32 => 2^32
+  | .w64 => 2^64
+
+inductive WordOp where | add | sub
+  deriving Repr
+
+def WordOp.apply (op : WordOp) (size : WordSize) (x y : Nat) : Nat :=
+  let m := size.modulus
+  match op with
+  | .add => (x + y) % m
+  | .sub => (x + m - y % m) % m
+
 inductive Expr where
   | lit (n : Nat)
   | reg (r : Nat)
   | add (a b : Expr)
+  | narrow (size : WordSize) (a : Expr)
+  | word (size : WordSize) (op : WordOp) (a b : Expr)
   deriving Repr
 
 /-- A finite, structured XDP model. Stack slots are private scalar locals.
@@ -54,6 +72,8 @@ def eval (s : State) : Expr → Nat
   | .lit n => n
   | .reg r => s.regs r
   | .add a b => eval s a + eval s b
+  | .narrow size x => eval s x % size.modulus
+  | .word size op x y => op.apply size (eval s x) (eval s y)
 
 def bytes (m : Mode) (off width : Nat) : List Event :=
   (List.range width).map fun i => ⟨m, .packetByte (off + i)⟩
@@ -134,6 +154,8 @@ def symEval (a : Env) : Expr → Scalar
   | .lit n => some n
   | .reg r => a.regs r
   | .add x y => Nat.add <$> symEval a x <*> symEval a y
+  | .narrow size x => (· % size.modulus) <$> symEval a x
+  | .word size op x y => op.apply size <$> symEval a x <*> symEval a y
 
 structure Models (a : Env) (s : State) : Prop where
   regs : ∀ i, Matches (a.regs i) (s.regs i)
@@ -147,6 +169,11 @@ private theorem eval_ok (h : Models a s) (e : Expr) : Matches (symEval a e) (eva
   induction e with
   | lit => simp [symEval, eval, Matches]
   | reg r => exact h.regs r
+  | narrow size x hx =>
+    cases ex : symEval a x <;> simp_all [symEval, eval, Matches]
+  | word size op x y hx hy =>
+    cases ex : symEval a x <;> cases ey : symEval a y <;>
+      simp_all [symEval, eval, Matches, Seq.seq]
   | add x y hx hy =>
     cases ex : symEval a x <;> cases ey : symEval a y <;>
       simp_all [symEval, eval, Matches, Seq.seq]

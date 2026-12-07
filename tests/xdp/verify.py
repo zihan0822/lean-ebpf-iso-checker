@@ -6,6 +6,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from packet import PacketTranslator
+
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / ".lake/xdp"
 NAMES = {"read12", "alsoRead12", "read13", "write12", "set0", "get0", "set1"}
@@ -21,21 +23,11 @@ def llvm_tool(name):
     return str(candidates[-1])
 
 
-def fixtures():
+def map_fixtures():
     # Match the entire function, including jump distances, context/stack offsets,
     # helper ID, relocation site and symbol. A compiler change requires review.
     patterns = {}
     ret = ["w0 = 0x2", "exit"]
-    for offset in (12, 13):
-        head = ["w2 = *(u32 *)(r1 + 0x4)", "w1 = *(u32 *)(r1 + 0x0)",
-                "r3 = r1", f"r3 += {offset + 1:#x}"]
-        load = [f"w1 = *(u8 *)(r1 + {offset:#x})"]
-        store = ["w2 = 0x1", f"*(u8 *)(r1 + {offset:#x}) = w2"]
-        for body, model in [(load, f".packetLoad 1 (.lit {offset}) 1 .exit"),
-                            (store, f".packetStore (.lit {offset}) 1 (.lit 1) .exit")]:
-            guard = f"if r3 > r2 goto +{len(body):#x}"
-            patterns[tuple(head + [guard] + body + ret)] = model
-
     for key, reg in [(0, "w1"), (1, "w6")]:
         head = [f"{reg} = {key:#x}", f"*(u32 *)(r10 - 0x4) = {reg}", "r2 = r10",
                 "r2 += -0x4", "r1 = 0x0 ll", "reloc 32 R_BPF_64_64 counters", "call 0x1"]
@@ -47,35 +39,45 @@ def fixtures():
     return patterns
 
 
-def translate(dump):
+def translate(dump, expected=NAMES):
     sections = re.split(r"^Disassembly of section ([^:]+):$", dump, flags=re.M)
     if "file format elf64-bpf" not in sections[0]:
         raise ValueError("Expected eBPF ELF disassembly")
-    patterns = fixtures()
+    patterns = map_fixtures()
     programs = {}
     for section, body in zip(sections[1::2], sections[2::2]):
         name = section.removeprefix("xdp/")
-        if section != "xdp/" + name or name not in NAMES or name in programs:
+        if section != "xdp/" + name or name not in expected or name in programs:
             raise ValueError(f"Unexpected executable section {section}")
         lines = [line.strip() for line in body.splitlines() if line.strip()]
         if lines.pop(0) != f"0000000000000000 <{name}>:":
             raise ValueError(f"Unexpected entry point in {section}")
         ops = []
+        instructions = []
+        next_pc = 0
         for line in lines:
             relocation = re.fullmatch(r"([0-9a-f]+):\s+(R_BPF_\w+)\s+(\w+)", line)
             if relocation:
                 address, kind, symbol = relocation.groups()
                 ops.append(f"reloc {int(address, 16)} {kind} {symbol}")
             else:
-                insn = re.fullmatch(r"\d+:\s+(.+?)(?: <[^<>]+>)?", line)
+                insn = re.fullmatch(r"(\d+):\s+(.+?)(?: <[^<>]+>)?", line)
                 if not insn:
                     raise ValueError(f"Unsupported disassembly line {line}")
-                ops.append(insn[1])
-        if tuple(ops) not in patterns:
-            raise ValueError(f"Unsupported instruction sequence in {section}; see toys.dis")
-        programs[name] = patterns[tuple(ops)]
-    if programs.keys() != NAMES:
-        raise ValueError(f"Missing sections: {NAMES - programs.keys()}")
+                pc, op = int(insn[1]), insn[2]
+                if pc != next_pc:
+                    raise ValueError(f"{name} instruction {pc}: expected instruction {next_pc}")
+                next_pc += 2 if op.endswith(" ll") else 1
+                ops.append(op)
+                instructions.append((pc, op))
+        if tuple(ops) in patterns:
+            programs[name] = patterns[tuple(ops)]
+        elif any(op.startswith("reloc ") for op in ops):
+            raise ValueError(f"{name}: unexpected relocated instruction sequence")
+        else:
+            programs[name] = PacketTranslator(name, instructions).translate()
+    if programs.keys() != expected:
+        raise ValueError(f"Missing sections: {expected - programs.keys()}")
     return programs
 
 
@@ -88,8 +90,9 @@ def lean_suite(programs):
                   "    packet := List.replicate 14 0, maps := fun _ _ => some 0 }"])
     # Independent expectations. Put the writer first in negative proofs.
     conflicts = {frozenset((reader, "write12")): ("write12", reader, ".packetByte 12")
-                 for reader in ("read12", "alsoRead12")}
+                 for reader in ("read12", "alsoRead12", "computed12")}
     conflicts[frozenset(("set0", "get0"))] = ("set0", "get0", ".mapEntry 0 0")
+    conflicts[frozenset(("read13", "write13"))] = ("write13", "read13", ".packetByte 13")
     for p, q in itertools.combinations(sorted(programs), 2):
         conflict = conflicts.get(frozenset((p, q)))
         if conflict:
@@ -110,11 +113,17 @@ def main():
     subprocess.run([os.getenv("CLANG", "clang"), "-target", "bpfel", "-O2", "-g", "-S",
                     "-emit-llvm", ROOT / "tests/xdp/toys.c", "-o", ir], check=True)
     subprocess.run([llvm_tool("llc"), "-mcpu=v3", "-filetype=obj", ir, "-o", obj], check=True)
-    dump = subprocess.check_output([llvm_tool("llvm-objdump"), "-dr", "--no-show-raw-insn", obj],
-                                   text=True)
-    (BUILD / "toys.dis").write_text(dump)
+    computed = BUILD / "computed.o"
+    subprocess.run([llvm_tool("llc"), "-mcpu=v3", "-filetype=obj", ROOT / "tests/xdp/computed.ll",
+                    "-o", computed], check=True)
+    programs = {}
+    for object_file, expected in [(obj, NAMES), (computed, {"computed12", "write13"})]:
+        dump = subprocess.check_output([llvm_tool("llvm-objdump"), "-dr", "--no-show-raw-insn",
+                                        object_file], text=True)
+        object_file.with_suffix(".dis").write_text(dump)
+        programs.update(translate(dump, expected))
     suite = BUILD / "CompiledFixtures.lean"
-    suite.write_text(lean_suite(translate(dump)))
+    suite.write_text(lean_suite(programs))
     subprocess.run(["lake", "build", "XdpIsolation"], cwd=ROOT, check=True)
     subprocess.run(["lake", "env", "lean", suite], cwd=ROOT, check=True)
 
