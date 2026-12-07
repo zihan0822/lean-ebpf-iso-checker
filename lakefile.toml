@@ -1,0 +1,9 @@
+name = "xdpIsolation"
+version = "0.1.0"
+defaultTargets = ["XdpIsolation", "Examples"]
+
+[[lean_lib]]
+name = "XdpIsolation"
+
+[[lean_lib]]
+name = "Examples"
