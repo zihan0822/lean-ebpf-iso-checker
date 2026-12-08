@@ -17,14 +17,14 @@ structure Event where
   deriving DecidableEq, Repr
 
 inductive WordSize where | w32 | w64
-  deriving Repr
+  deriving DecidableEq, Repr
 
 def WordSize.modulus : WordSize → Nat
   | .w32 => 2^32
   | .w64 => 2^64
 
 inductive WordOp where | add | sub
-  deriving Repr
+  deriving DecidableEq, Repr
 
 def WordOp.apply (op : WordOp) (size : WordSize) (x y : Nat) : Nat :=
   let m := size.modulus
@@ -38,6 +38,27 @@ inductive Expr where
   | add (a b : Expr)
   | narrow (size : WordSize) (a : Expr)
   | word (size : WordSize) (op : WordOp) (a b : Expr)
+  deriving DecidableEq, Repr
+
+inductive PacketArg where
+  | reg (r : Nat)
+  | imm (n : Int)
+  deriving Repr
+
+inductive PacketAlu where | mov | add | sub
+  deriving DecidableEq, Repr
+
+inductive PacketOp where
+  | alu (size : WordSize) (op : PacketAlu) (dst : Nat) (src : PacketArg)
+  | load (width dst base : Nat) (disp : Int)
+  | store (width base : Nat) (disp : Int) (src : Nat)
+  | guardGt (left right target : Nat)
+  | exit
+  deriving Repr
+
+structure PacketInstr where
+  pc : Nat
+  op : PacketOp
   deriving Repr
 
 /-- A finite, structured XDP model. Stack slots are private scalar locals.
@@ -45,6 +66,7 @@ inductive Expr where
 inductive Program where
   | exit
   | unsupported
+  | packetCode (code : List PacketInstr)
   | assign (dst : Nat) (src : Expr) (next : Program)
   | stackStore (slot : Nat) (src : Expr) (next : Program)
   | stackLoad (dst slot : Nat) (next : Program)
@@ -68,6 +90,142 @@ structure State where
 def setAt (f : Nat → α) (i : Nat) (v : α) : Nat → α :=
   fun j => if j = i then v else f j
 
+namespace PacketCode
+
+/-- The base expression refers to immutable scalar snapshots. Keep constant
+    displacements separate so a guard at p+width matches an access at p. -/
+structure Offset where
+  base : Expr := .lit 0
+  disp : Int := 0
+  deriving DecidableEq
+
+private def wordLit (n : Int) : Expr := .lit ((n % (2 ^ 64)).toNat)
+
+def Offset.expr (o : Offset) : Expr :=
+  .word .w64 .add o.base (wordLit o.disp)
+
+inductive Value where
+  | uninit | context | frame | packetEnd
+  | scalar (value : Expr)
+  | packet (offset : Offset)
+
+structure StackSlot where
+  depth : Nat
+  width : Nat
+  value : Expr
+
+structure Cursor where
+  regs : Nat → Value := fun r => if r = 1 then .context else if r = 10 then .frame else .uninit
+  slots : List StackSlot := []
+  bound : Option Offset := none
+  accessed : Bool := false
+
+/-- Each scalar-producing instruction writes a fresh snapshot at its PC.
+    Scalar expressions shared by the two interpreters refer to these snapshots. -/
+inductive Action where
+  | skip
+  | assign (dst : Nat) (value : Expr)
+  | guard (limit : Expr)
+  | load (dst : Nat) (offset : Expr) (width : Nat) (guarded : Bool)
+  | store (offset : Expr) (width : Nat) (value : Expr) (guarded : Bool)
+
+private def Cursor.bind (c : Cursor) (r : Nat) (v : Value) : Cursor :=
+  { c with regs := setAt c.regs r v }
+
+private def Cursor.scalar (c : Cursor) (pc r : Nat) (v : Expr) : Cursor × Action :=
+  (c.bind r (.scalar (.reg pc)), .assign pc v)
+
+private def alu (c : Cursor) (pc : Nat) (size : WordSize) (op : PacketAlu)
+    (dst : Nat) (src : PacketArg) : Option (Cursor × Action) := do
+  guard (dst < 10)
+  let arg ← match src with
+    | .reg r => do
+      guard (r ≤ 10)
+      pure (c.regs r)
+    | .imm n => pure (.scalar (wordLit n))
+  if op == .mov then
+    match arg with
+    | .uninit => none
+    | .scalar e => return c.scalar pc dst (.narrow size e)
+    | ptr => do
+      guard (size == .w64)
+      return (c.bind dst ptr, .skip)
+  else
+    let .scalar rhs := arg | none
+    let kind := if op == .add then WordOp.add else .sub
+    match c.regs dst with
+    | .scalar lhs => return c.scalar pc dst (.word size kind lhs rhs)
+    | .packet o =>
+      guard (size == .w64)
+      let off := match src with
+        | .imm n => { o with disp := o.disp + (if op == .add then n else -n) }
+        | .reg _ => { base := .word .w64 kind o.expr rhs, disp := 0 : Offset }
+      return (c.bind dst (.packet off), .skip)
+    | _ => none
+
+private def memory (c : Cursor) (pc width base r : Nat) (disp : Int) (load : Bool) :
+    Option (Cursor × Action) := do
+  guard (base ≤ 10 && (if load then r < 10 else r ≤ 10) && [1,4,8].contains width)
+  match c.regs base with
+  | .context =>
+    guard (load && width == 4 && (disp == 0 || disp == 4))
+    return (c.bind r (if disp == 0 then .packet {} else .packetEnd), .skip)
+  | .frame =>
+    let slot := (-disp).toNat
+    guard ((width == 4 || width == 8) && width ≤ slot && slot ≤ 512 && slot % width == 0)
+    let size := if width == 4 then WordSize.w32 else .w64
+    if load then
+      let some stored := c.slots.find? (fun x => x.depth == slot) | none
+      guard (width ≤ stored.width)
+      return c.scalar pc r (.narrow size stored.value)
+    else
+      let .scalar e := c.regs r | none
+      let others := c.slots.filter (fun x => x.depth != slot)
+      guard (others.all fun x => x.depth ≤ slot - width || slot ≤ x.depth - x.width)
+      return ({ c with slots := ⟨slot, width, .narrow size e⟩ :: others }, .skip)
+  | .packet o =>
+    let off := { o with disp := o.disp + disp }
+    let ok := c.bound == some { off with disp := off.disp + width }
+    let next := { c with bound := none, accessed := true }
+    if load then
+      return (next.bind r (.scalar (.reg pc)), .load pc off.expr width ok)
+    else
+      let .scalar e := c.regs r | none
+      return (next, .store off.expr width e ok)
+  | _ => none
+
+private def step (c : Cursor) (i : PacketInstr) (ret : Nat) : Option (Cursor × Action) := do
+  match i.op with
+  | .alu size op dst src => alu c i.pc size op dst src
+  | .load w dst base d => memory c i.pc w base dst d true
+  | .store w base d src => memory c i.pc w base src d false
+  | .guardGt l r target =>
+    let .packet off := c.regs l | none
+    let .packetEnd := c.regs r | none
+    guard (target == ret && i.pc < target && c.bound.isNone)
+    return ({ c with bound := some off }, .guard off.expr)
+  | .exit => none
+
+/-- Only forward bounds branches to the common XDP_PASS epilogue are supported.
+    Strictly increasing PCs also make each scalar snapshot name fresh. -/
+private def body (code : List PacketInstr) : Option (Nat × List PacketInstr) := do
+  let ⟨endPC, .exit⟩ :: ⟨ret, .alu .w32 .mov 0 (.imm 2)⟩ :: rev := code.reverse | none
+  let pcs := code.map (·.pc)
+  guard (endPC == ret + 1 && (pcs.zip (pcs.drop 1)).all (fun (a,b) => a < b))
+  return (ret, rev.reverse)
+
+/-- The register tags and stack layout are shared by both interpreters. Their
+    scalar snapshots are interpreted in State for execution and Env for analysis. -/
+private def run (apply : Action → (σ → α) → σ → α) (finish : Bool → σ → α)
+    (ret : Nat) (c : Cursor) : List PacketInstr → σ → α
+  | [] => finish (c.accessed && c.bound.isNone)
+  | i :: rest =>
+    match step c i ret with
+    | none => finish false
+    | some (next, act) => apply act (run apply finish ret next rest)
+
+end PacketCode
+
 def eval (s : State) : Expr → Nat
   | .lit n => n
   | .reg r => s.regs r
@@ -83,9 +241,40 @@ def entry (m : Mode) (id key : Nat) : Event := ⟨m, .mapEntry id key⟩
 def changeMap (s : State) (id key : Nat) (v : Option Nat) : State :=
   { s with maps := setAt s.maps id (setAt (s.maps id) key v) }
 
+private def loadBytes (packet : List UInt8) (o w : Nat) : Nat :=
+  (List.range w).foldr (fun i acc => (packet[o+i]!).toNat + 256 * acc) 0
+
+private def storeBytes (packet : List UInt8) (o w v : Nat) : List UInt8 :=
+  packet.zipIdx.map fun (b,i) =>
+    if o ≤ i ∧ i < o + w then UInt8.ofNat (v / 256^(i-o)) else b
+
+private def traceAction (op : PacketCode.Action) (k : State → List Event) (s : State) : List Event :=
+  match op with
+  | .skip => k s
+  | .assign r e => k { s with regs := setAt s.regs r (eval s e) }
+  | .guard lim => if eval s lim ≤ s.packet.length then k s else []
+  | .load r e w _ =>
+    let o := eval s e
+    if o + w ≤ s.packet.length then
+      bytes .read o w ++ k { s with regs := setAt s.regs r (loadBytes s.packet o w) }
+    else []
+  | .store e w v _ =>
+    let o := eval s e
+    if o + w ≤ s.packet.length then
+      bytes .write o w ++ k { s with packet := storeBytes s.packet o w (eval s v) }
+    else []
+
+private def runTrace := PacketCode.run traceAction (fun _ _ => [])
+
+private def packetTrace (s : State) (code : List PacketInstr) : List Event :=
+  match PacketCode.body code with
+  | none => []
+  | some (ret, ops) => runTrace ret {} ops s
+
 /-- Little-endian scalar packet accesses. A failed bounds check ends execution.
     The trace contains precisely the modeled accesses up to termination or failure. -/
 def trace (s : State) : Program → List Event
+  | .packetCode code => packetTrace s code
   | .exit | .unsupported => []
   | .assign r e k => trace { s with regs := setAt s.regs r (eval s e) } k
   | .stackStore i e k => trace { s with stack := setAt s.stack i (eval s e) } k
@@ -94,14 +283,13 @@ def trace (s : State) : Program → List Event
   | .packetLoad r e w k =>
     let o := eval s e
     if o + w ≤ s.packet.length then
-      let v := (List.range w).foldr (fun i acc => (s.packet[o+i]!).toNat + 256 * acc) 0
+      let v := loadBytes s.packet o w
       bytes .read o w ++ trace { s with regs := setAt s.regs r v } k
     else []
   | .packetStore e w src k =>
     let o := eval s e
     if o + w ≤ s.packet.length then
-      let updated := s.packet.zipIdx.map fun (b,i) =>
-        if o ≤ i ∧ i < o+w then UInt8.ofNat (eval s src / 256^(i-o)) else b
+      let updated := storeBytes s.packet o w (eval s src)
       bytes .write o w ++ trace { s with packet := updated } k
     else []
   | .lookup id e hit miss =>
@@ -197,11 +385,29 @@ def Covers (xs : Summary) (e : Event) :=
 def packetRegions (m : Mode) (off : Scalar) (w : Nat) : Summary :=
   (List.range w).map fun i => (m, .packet ((· + i) <$> off))
 
+private def summarizeAction (op : PacketCode.Action) (k : Env → Option Summary) (a : Env) :
+    Option Summary :=
+  match op with
+  | .skip | .guard _ => k a
+  | .assign r e => k { a with regs := setAt a.regs r (symEval a e) }
+  | .load r e w ok =>
+    if ok then (packetRegions .read (symEval a e) w ++ ·) <$>
+      k { a with regs := setAt a.regs r none } else none
+  | .store e w _ ok =>
+    if ok then (packetRegions .write (symEval a e) w ++ ·) <$> k a else none
+
+private def runSummary := PacketCode.run summarizeAction (fun ok _ => if ok then some [] else none)
+
+private def packetSummary (a : Env) (code : List PacketInstr) : Option Summary := do
+  let (ret, ops) ← PacketCode.body code
+  runSummary ret {} ops a
+
 /-- Symbolically execute both feasible successors. Unknown instructions yield
     no summary. Map presence and externally loaded scalar values are unconstrained. -/
 def summarize (a : Env) : Program → Option Summary
   | .exit => some []
   | .unsupported => none
+  | .packetCode code => packetSummary a code
   | .assign r e k => summarize { a with regs := setAt a.regs r (symEval a e) } k
   | .stackStore i e k => summarize { a with stack := setAt a.stack i (symEval a e) } k
   | .stackLoad r i k => summarize { a with regs := setAt a.regs r (a.stack i) } k
@@ -271,10 +477,67 @@ private theorem ptr_hit (h : Models a s) (e : Expr) (id : Nat) :
 private theorem packet_ok (h : Models a s) (p : List UInt8) :
     Models a {s with packet := p} := ⟨h.regs,h.stack,h.ptr⟩
 
+private theorem action_covers (op : PacketCode.Action)
+    {traceK : State → List Event} {summaryK : Env → Option Summary}
+    (ih : ∀ {a s xs}, Models a s → summaryK a = some xs → e ∈ traceK s → Covers xs e)
+    (h : Models a s) (hs : summarizeAction op summaryK a = some xs)
+    (he : e ∈ traceAction op traceK s) : Covers xs e := by
+  cases op with
+  | skip => exact ih h hs he
+  | assign r v => exact ih (reg_ok h (eval_ok h v)) hs he
+  | guard lim =>
+    simp only [traceAction] at he
+    split at he
+    · exact ih h hs he
+    · simp at he
+  | load r off w ok =>
+    cases ok <;> simp only [summarizeAction, Bool.false_eq_true, if_false, reduceCtorEq,
+      if_true] at hs
+    cases ek : summaryK {a with regs := setAt a.regs r none} <;> simp [ek] at hs
+    subst xs
+    simp only [traceAction] at he
+    split at he <;> simp_all only [List.not_mem_nil, List.mem_append, cover_append]
+    exact he.elim (fun he => Or.inl (bytes_ok (eval_ok h off) he))
+      (fun he => Or.inr (ih (reg_ok h (any_ok _)) ek he))
+  | store off w v ok =>
+    cases ok <;> simp only [summarizeAction, Bool.false_eq_true, if_false, reduceCtorEq,
+      if_true] at hs
+    cases ek : summaryK a <;> simp [ek] at hs
+    subst xs
+    simp only [traceAction] at he
+    split at he <;> simp_all only [List.not_mem_nil, List.mem_append, cover_append]
+    exact he.elim (fun he => Or.inl (bytes_ok (eval_ok h off) he))
+      (fun he => Or.inr (ih (packet_ok h _) ek he))
+
+/-- Induction on decoded instructions. Both runs carry the same provenance cursor;
+    Models relates the snapshots used by its registers, packet offsets, and stack slots. -/
+private theorem packet_run_covers (ops : List PacketInstr) (c : PacketCode.Cursor)
+    (h : Models a s) (hs : runSummary ret c ops a = some xs)
+    (he : e ∈ runTrace ret c ops s) : Covers xs e := by
+  induction ops generalizing c a s xs with
+  | nil => simp [runTrace, PacketCode.run] at he
+  | cons i rest ih =>
+    cases eq : PacketCode.step c i ret with
+    | none => simp [runTrace, PacketCode.run, eq] at he
+    | some pair =>
+      obtain ⟨next, act⟩ := pair
+      simp only [runTrace, runSummary, PacketCode.run, eq] at he hs
+      exact action_covers act (ih next) h hs he
+
+private theorem packet_covers (code : List PacketInstr) (h : Models a s)
+    (hs : packetSummary a code = some xs) (he : e ∈ packetTrace s code) : Covers xs e := by
+  cases eq : PacketCode.body code with
+  | none => simp [packetTrace, eq] at he
+  | some pair =>
+    obtain ⟨ret, ops⟩ := pair
+    simp [packetSummary, packetTrace, eq] at hs he
+    exact packet_run_covers ops {} h hs he
+
 /-- Each event of each concrete run is represented in every successful summary. -/
 theorem summary_covers (p : Program) (h : Models a s)
     (hs : summarize a p = some xs) (he : e ∈ trace s p) : Covers xs e := by
   induction p generalizing a s xs with
+  | packetCode code => exact packet_covers _ h hs he
   | exit | unsupported => simp [trace] at he
   | assign r v k ih => exact ih (reg_ok h (eval_ok h v)) hs he
   | stackStore i v k ih =>
