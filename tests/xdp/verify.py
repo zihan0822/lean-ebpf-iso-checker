@@ -5,12 +5,18 @@ import re
 import shutil
 import subprocess
 from pathlib import Path
+from textwrap import indent
 
-from packet import PacketTranslator
+from computed_offsets.check import dependency_checks
+from translator.packet import PacketTranslator
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / ".lake/xdp"
-NAMES = {"read12", "alsoRead12", "read13", "write12", "set0", "get0", "set1"}
+FIXTURES = {
+    "packet_offsets": {"read12", "alsoRead12", "read13", "write12", "write13"},
+    "computed_offsets": {"computed12"},
+    "map_accesses": {"set0", "get0", "set1"},
+}
 
 
 def llvm_tool(name):
@@ -39,7 +45,7 @@ def map_fixtures():
     return patterns
 
 
-def translate(dump, expected=NAMES):
+def translate(dump, expected):
     sections = re.split(r"^Disassembly of section ([^:]+):$", dump, flags=re.M)
     if "file format elf64-bpf" not in sections[0]:
         raise ValueError("Expected eBPF ELF disassembly")
@@ -81,13 +87,18 @@ def translate(dump, expected=NAMES):
     return programs
 
 
-def lean_suite(programs):
+def lean_definition(name, model):
+    return f"def {name} : Program :=\n" + indent(model, "  ")
+
+
+def lean_suite(programs, extra_checks):
     lines = ["import XdpIsolation", "open Xdp", "namespace CompiledFixtures"]
     for name, model in programs.items():
-        lines.append(f"def {name} : Program := {model}")
+        lines.append(lean_definition(name, model))
     lines.extend(["def witness : State :=",
                   "  { regs := fun _ => 0, stack := fun _ => 0,",
                   "    packet := List.replicate 14 0, maps := fun _ _ => some 0 }"])
+    lines.extend(extra_checks)
     # Independent expectations. Put the writer first in negative proofs.
     conflicts = {frozenset((reader, "write12")): ("write12", reader, ".packetByte 12")
                  for reader in ("read12", "alsoRead12", "computed12")}
@@ -107,25 +118,42 @@ def lean_suite(programs):
     return "\n".join(lines + ["end CompiledFixtures", ""])
 
 
-def main():
-    BUILD.mkdir(parents=True, exist_ok=True)
-    ir, obj = BUILD / "toys.ll", BUILD / "toys.o"
+def compile_fixture(behavior):
+    target = BUILD / behavior
+    target.mkdir(parents=True, exist_ok=True)
+    source = Path(__file__).resolve().parent / behavior / "programs.c"
+    ir, obj = target / "programs.ll", target / "programs.o"
     subprocess.run([os.getenv("CLANG", "clang"), "-target", "bpfel", "-O2", "-g", "-S",
-                    "-emit-llvm", ROOT / "tests/xdp/toys.c", "-o", ir], check=True)
+                    "-emit-llvm", source, "-o", ir], check=True)
     subprocess.run([llvm_tool("llc"), "-mcpu=v3", "-filetype=obj", ir, "-o", obj], check=True)
-    computed = BUILD / "computed.o"
-    subprocess.run([llvm_tool("llc"), "-mcpu=v3", "-filetype=obj", ROOT / "tests/xdp/computed.ll",
-                    "-o", computed], check=True)
+    dump = subprocess.check_output([llvm_tool("llvm-objdump"), "-dr", "--no-show-raw-insn", obj],
+                                   text=True)
+    obj.with_suffix(".dis").write_text(dump)
+    return dump
+
+
+def main():
     programs = {}
-    for object_file, expected in [(obj, NAMES), (computed, {"computed12", "write13"})]:
-        dump = subprocess.check_output([llvm_tool("llvm-objdump"), "-dr", "--no-show-raw-insn",
-                                        object_file], text=True)
-        object_file.with_suffix(".dis").write_text(dump)
+    extra_checks = []
+    for behavior, expected in FIXTURES.items():
+        dump = compile_fixture(behavior)
         programs.update(translate(dump, expected))
+        if behavior == "computed_offsets":
+            extra_checks.extend(dependency_checks(dump, translate))
     suite = BUILD / "CompiledFixtures.lean"
-    suite.write_text(lean_suite(programs))
+    suite.write_text(lean_suite(programs, extra_checks))
     subprocess.run(["lake", "build", "XdpIsolation"], cwd=ROOT, check=True)
     subprocess.run(["lake", "env", "lean", suite], cwd=ROOT, check=True)
+    for behavior, names in FIXTURES.items():
+        directory = Path(__file__).resolve().parent / behavior / "lean"
+        directory.mkdir(exist_ok=True)
+        for name in sorted(names):
+            definition = lean_definition(name, programs[name])
+            path = directory / f"{name}.lean"
+            path.write_text(f"-- Generated from {name} in tests/xdp/{behavior}/programs.c\n"
+                            "import XdpIsolation\n\nopen Xdp\nnamespace CompiledFixtures\n\n"
+                            f"{definition}\n\nend CompiledFixtures\n")
+            subprocess.run(["lake", "env", "lean", path], cwd=ROOT, check=True)
 
 
 if __name__ == "__main__":

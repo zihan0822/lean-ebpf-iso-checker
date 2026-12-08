@@ -136,8 +136,9 @@ class PacketTranslator:
                 if self.guard is not None or not self.accesses:
                     self.fail("expected a guarded packet access")
                 program = ".exit"
-                for step in reversed(self.steps):
-                    program = f"({step} {program})"
+                for depth in reversed(range(len(self.steps))):
+                    separator = " " if program == ".exit" else "\n" + "  " * (depth + 1)
+                    program = f"({self.steps[depth]}{separator}{program})"
                 return program
             branch = re.fullmatch(rf"if ({REG}) > ({REG}) goto \+({IMM})", self.op)
             if branch:
