@@ -15,6 +15,7 @@ BUILD = ROOT / ".lake/xdp"
 FIXTURES = {
     "packet_offsets": {"read12", "alsoRead12", "read13", "write12", "write13"},
     "computed_offsets": {"computed12"},
+    "branches": {"branchRead"},
     "map_accesses": {"set0", "get0", "set1"},
 }
 
@@ -98,6 +99,16 @@ def lean_suite(programs, extra_checks):
     lines.extend(["def witness : State :=",
                   "  { regs := fun _ => 0, stack := fun _ => 0,",
                   "    packet := List.replicate 14 0, maps := fun _ _ => some 0 }"])
+    lines.extend([
+        "def branchInput (tag : UInt8) : State := { witness with packet := tag :: List.replicate 5 0 }",
+        "def branchReads (offset : Nat) : List Event := [⟨.read, .packetByte 0⟩, ⟨.read, .packetByte offset⟩]",
+        "example : trace (branchInput 7) branchRead = branchReads 3 := by decide",
+        "example : trace (branchInput 0) branchRead = branchReads 5 := by decide",
+        "def expectedReads (offsets : List Nat) : Option Summary := "
+        "some (offsets.map fun n => (.read, .packet (some n)))",
+        "example : summarize {} branchRead = expectedReads [0,3,5] ∨ "
+        "summarize {} branchRead = expectedReads [0,5,3] := by decide",
+    ])
     lines.extend(extra_checks)
     # Independent expectations. Put the writer first in negative proofs.
     conflicts = {frozenset((reader, "write12")): ("write12", reader, ".packetByte 12")

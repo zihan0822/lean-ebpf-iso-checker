@@ -11,7 +11,12 @@ class PacketTranslationTests(unittest.TestCase):
     access = "w1 = *(u8 *)(r1 + 0xc)"
 
     def check_lean(self, ops, checks):
-        program = PacketTranslator("fixture", list(enumerate(ops))).translate()
+        instructions = []
+        pc = 0
+        for op in ops:
+            instructions.append((pc, op))
+            pc += 2 if op.endswith(" ll") else 1
+        program = PacketTranslator("fixture", instructions).translate()
         proof = ("import XdpIsolation\nopen Xdp\n"
                  f"def fixture : Program := {program}\n" + checks)
         result = subprocess.run(["lake", "env", "lean", "--stdin"], input=proof, text=True,
@@ -24,7 +29,48 @@ class PacketTranslationTests(unittest.TestCase):
         self.check_lean(ops, "example : checkIsolation fixture .exit = .unknown := by decide\n")
 
     def test_guard_targets_exit_instruction(self):
-        self.reject(self.prefix, ["if r3 > r2 goto +0x2", self.access])
+        self.check_lean(self.prefix + ["if r3 > r2 goto +0x2", self.access, "w0 = 2", "exit"],
+                        "example : summarize {} fixture = some [(.read, .packet (some 12))] := by decide")
+
+    def test_invalid_jump_targets(self):
+        for target in (1, 4):
+            with self.subTest(target=target):
+                self.check_lean([f"goto +{target}", "r4 = 0x100000000 ll", "exit"],
+                                "example : summarize {} fixture = none := by decide")
+        with self.assertRaisesRegex(ValueError, "backward jump"):
+            PacketTranslator("loop", [(0, "goto -1")]).translate()
+        self.check_lean(["w0 = 1"], "example : summarize {} fixture = none := by decide")
+        self.check_lean(["exit"], """
+example : summarize {} (.packetCode [⟨0, .jump 0⟩, ⟨1, .exit⟩]) = none := by decide
+""")
+
+    def test_unsigned_comparison_and_pruning(self):
+        # Both exits are reachable in the instruction graph. Only the chosen arm
+        # is type-checked, so reaching the uninitialized load would yield unknown.
+        cases = [("w3 == 1", True), ("r3 != r4", True), ("w3 < w4", True),
+                 ("r3 <= 1", False), ("r3 > r4", True), ("w3 >= w4", False),
+                 ("r3 < -1", True), ("r3 < 0xffffffff", True)]
+        for condition, taken in cases:
+            with self.subTest(condition=condition):
+                bad = "w5 = *(u8 *)(r6 + 0)"
+                arms = [bad, "exit", "exit"] if taken else ["exit", "exit", bad, "exit"]
+                self.check_lean(["r3 = 0x100000001 ll", "w4 = 2",
+                                 f"if {condition} goto +2"] + arms,
+                                "example : summarize {} fixture = some [] := by decide")
+
+    def test_guard_fact_is_local_to_one_arm(self):
+        # Both successors reach the same access. Only the jump edge has the bound.
+        self.reject(self.prefix, ["if r3 <= r2 goto +1", "goto +0", self.access])
+
+    def test_success_edge_and_reversed_bounds(self):
+        for condition in ("r3 <= r2", "r2 >= r3"):
+            with self.subTest(condition=condition):
+                self.check_lean(self.prefix + [f"if {condition} goto +1", "exit",
+                                               self.access, "goto +1", "exit", "exit"],
+                                "example : summarize {} fixture = "
+                                "some [(.read, .packet (some 12))] := by decide")
+        self.check_lean(self.prefix + ["if r2 < r3 goto +1", self.access, "exit"],
+                        "example : summarize {} fixture = some [(.read, .packet (some 12))] := by decide")
 
     def test_guard_checks_wrong_offset(self):
         self.reject(self.prefix, ["if r3 > r2 goto +0x1",

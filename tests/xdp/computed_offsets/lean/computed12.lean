@@ -18,7 +18,7 @@ def computed12 : Program :=
     ⟨9, .alu .w64 .mov 3 (.reg 2)⟩,
     ⟨10, .alu .w64 .add 3 (.imm (1))⟩,
     ⟨11, .load 4 1 1 (4)⟩,
-    ⟨12, .guardGt 3 1 14⟩,
+    ⟨12, .branch .w64 .gt 3 (.reg 1) 14⟩,
     ⟨13, .load 1 1 2 (0)⟩,
     ⟨14, .alu .w32 .mov 0 (.imm (2))⟩,
     ⟨15, .exit⟩])
