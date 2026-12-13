@@ -76,6 +76,51 @@ example : summarize {} (.packetCode [⟨0, .jump 0⟩, ⟨1, .exit⟩]) = none :
         self.reject(self.prefix, ["if r3 > r2 goto +0x1",
                                   "w1 = *(u8 *)(r1 + 0xd)"])
 
+    def test_packet_halfword_load(self):
+        ops = self.prefix[:3] + [
+            "r3 += 14", "if r3 > r2 goto +6", "r4 = *(u16 *)(r1 + 12)",
+            "if r4 != 0xfedc goto +4", "r3 += 1", "if r3 > r2 goto +2",
+            "w5 = *(u8 *)(r1 + 14)", "exit", "exit",
+        ]
+        self.check_lean(ops, """
+def input (tail : List UInt8) : State :=
+  { regs := fun _ => 0, stack := fun _ => 0, maps := fun _ _ => none,
+    packet := List.replicate 12 0 ++ tail }
+example : trace (input [0xdc, 0xfe, 0]) fixture = bytes .read 12 3 := by decide
+example : trace (input [0xfe, 0xdc, 0]) fixture = bytes .read 12 2 := by decide
+example : trace (input [0xdc]) fixture = [] := by decide
+example : summarize {} fixture =
+    some [(.read, .packet (some 12)), (.read, .packet (some 13)),
+      (.read, .packet (some 14))] := by decide
+""")
+
+    def test_packet_halfword_store(self):
+        ops = self.prefix[:3] + [
+            "r3 += 14", "w4 = 0x12fedc", "if r3 > r2 goto +8",
+            "*(u16 *)(r1 + 12) = w4", "if r3 > r2 goto +6", "r5 = *(u16 *)(r1 + 12)",
+            "if r5 != 0xfedc goto +4", "r3 += 1", "if r3 > r2 goto +2",
+            "w5 = *(u8 *)(r1 + 14)", "exit", "exit",
+        ]
+        self.check_lean(ops, """
+def input (len : Nat) : State :=
+  { regs := fun _ => 0, stack := fun _ => 0, maps := fun _ _ => none,
+    packet := List.replicate len 0 }
+example : trace (input 15) fixture = bytes .write 12 2 ++ bytes .read 12 3 := by decide
+example : trace (input 13) fixture = [] := by decide
+example : checkIsolation fixture (.packetLoad 0 (.lit 13) 1 .exit) =
+    .possibleConflict := by decide
+example : checkIsolation fixture (.packetLoad 0 (.lit 14) 1 .exit) = .verified := by decide
+""")
+
+    def test_halfword_access_requires_matching_packet_bound(self):
+        for access in ("w5 = *(u16 *)(r1 + 12)", "*(u16 *)(r1 + 12) = w4"):
+            with self.subTest(access=access):
+                self.reject(self.prefix + ["w4 = 0"], ["if r3 > r2 goto +1", access])
+
+    def test_halfword_frame_access_is_unsupported(self):
+        self.reject(["w4 = 1"], ["*(u16 *)(r10 - 2) = w4"])
+        self.reject(["w4 = 1", "*(u32 *)(r10 - 4) = w4"], ["w5 = *(u16 *)(r10 - 4)"])
+
     def test_unsupported_opcode(self):
         with self.assertRaisesRegex(ValueError, "instruction 4"):
             PacketTranslator("bad", list(enumerate(self.prefix + ["r3 *= 2"]))).translate()

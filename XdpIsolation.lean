@@ -177,7 +177,7 @@ private def alu (c : Cursor) (pc : Nat) (size : WordSize) (op : PacketAlu)
 
 private def memory (c : Cursor) (pc width base r : Nat) (disp : Int) (load : Bool) :
     Option (Cursor × Action) := do
-  guard (base ≤ 10 && (if load then r < 10 else r ≤ 10) && [1,4,8].contains width)
+  guard (base ≤ 10 && (if load then r < 10 else r ≤ 10) && [1,2,4,8].contains width)
   match c.regs base with
   | .context =>
     guard (load && width == 4 && (disp == 0 || disp == 4))
