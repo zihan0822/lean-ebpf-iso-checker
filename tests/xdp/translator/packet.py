@@ -42,11 +42,13 @@ class PacketTranslator:
             dst, bits, base, sign, imm = load.groups()
             return (f".load {int(bits) // 8} {register(dst)} {register(base)} "
                     f"({displacement(sign, imm)})")
-        store = re.fullmatch(rf"{MEM} = ({REG})", op)
+        store = re.fullmatch(rf"{MEM} = ({ARG})", op)
         if store:
             bits, base, sign, imm, src = store.groups()
-            return (f".store {int(bits) // 8} {register(base)} "
-                    f"({displacement(sign, imm)}) {register(src)}")
+            address = f"{int(bits) // 8} {register(base)} ({displacement(sign, imm)})"
+            if re.fullmatch(REG, src):
+                return f".store {address} {register(src)}"
+            return f".storeImm {address} ({int(src, 0)})"
         alu = re.fullmatch(rf"({REG}) (=|\+=|-=) ({ARG})", op)
         wide = re.fullmatch(rf"(r[0-9]) = ({IMM}) ll", op)
         if alu or wide:

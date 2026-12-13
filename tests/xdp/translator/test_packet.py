@@ -121,6 +121,54 @@ example : checkIsolation fixture (.packetLoad 0 (.lit 14) 1 .exit) = .verified :
         self.reject(["w4 = 1"], ["*(u16 *)(r10 - 2) = w4"])
         self.reject(["w4 = 1", "*(u32 *)(r10 - 4) = w4"], ["w5 = *(u16 *)(r10 - 4)"])
 
+    def test_packet_immediate_store_widths(self):
+        cases = [(1, "0x12345678", "0x78"), (2, "0x12345678", "0x5678"),
+                 (4, "0xa1b2c3d4", "0xa1b2c3d4"), (8, "0xfffffffe", "0xfffffffffffffffe"),
+                 (8, "-0x2", "0xfffffffffffffffe")]
+        for width, immediate, expected in cases:
+            with self.subTest(width=width, immediate=immediate):
+                ops = self.prefix[:3] + [
+                    f"r3 += {12 + width}", "if r3 > r2 goto +9",
+                    f"*(u{width * 8} *)(r1 + 12) = {immediate}", "if r3 > r2 goto +7",
+                    f"r5 = *(u{width * 8} *)(r1 + 12)", f"r6 = {expected} ll",
+                    "if r5 != r6 goto +3", "r3 += 1", "if r3 > r2 goto +1",
+                    f"w5 = *(u8 *)(r1 + {12 + width})", "exit",
+                ]
+                self.check_lean(ops, f"""
+def input (len : Nat) : State :=
+  {{ regs := fun _ => 0, stack := fun _ => 0, maps := fun _ _ => none,
+    packet := List.replicate len 0 }}
+example : trace (input {13 + width}) fixture =
+    bytes .write 12 {width} ++ bytes .read 12 {width + 1} := by decide
+example : trace (input {11 + width}) fixture = [] := by decide
+example : checkIsolation fixture (.packetLoad 0 (.lit {11 + width}) 1 .exit) =
+    .possibleConflict := by decide
+""")
+
+    def test_immediate_store_requires_matching_packet_bound(self):
+        self.reject(self.prefix, ["if r3 > r2 goto +1", "*(u16 *)(r1 + 12) = 0"])
+
+    def test_immediate_store_rejects_context_and_scalar_bases(self):
+        self.reject([], ["*(u32 *)(r1 + 0) = 0"])
+        self.reject(["w1 = 1"], ["*(u32 *)(r1 + 0) = 0"])
+
+    def test_frame_immediate_store_widths(self):
+        cases = [(4, "0xfffffffe"), (8, "0xfffffffffffffffe")]
+        for width, expected in cases:
+            with self.subTest(width=width):
+                self.assert_reads_byte_12([
+                    f"*(u{width * 8} *)(r10 - {width}) = -2",
+                    f"r5 = *(u{width * 8} *)(r10 - {width})", f"r6 = {expected} ll",
+                    "if r5 != r6 goto +1", "r1 += 12",
+                ])
+
+    def test_invalid_frame_immediate_stores(self):
+        for access in ("*(u8 *)(r10 - 1) = 0", "*(u16 *)(r10 - 2) = 0",
+                       "*(u32 *)(r10 - 5) = 0", "*(u64 *)(r10 - 520) = 0"):
+            with self.subTest(access=access):
+                self.reject([], [access])
+        self.reject(["*(u64 *)(r10 - 8) = -2"], ["*(u32 *)(r10 - 4) = 0"])
+
     def test_unsupported_opcode(self):
         with self.assertRaisesRegex(ValueError, "instruction 4"):
             PacketTranslator("bad", list(enumerate(self.prefix + ["r3 *= 2"]))).translate()

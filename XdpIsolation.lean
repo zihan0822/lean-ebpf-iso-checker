@@ -66,6 +66,7 @@ inductive PacketOp where
   | alu (size : WordSize) (op : PacketAlu) (dst : Nat) (src : PacketArg)
   | load (width dst base : Nat) (disp : Int)
   | store (width base : Nat) (disp : Int) (src : Nat)
+  | storeImm (width base : Nat) (disp imm : Int)
   | guardGt (left right target : Nat)
   | exit
   deriving Repr
@@ -114,6 +115,10 @@ structure Offset where
   deriving DecidableEq
 
 private def wordLit (n : Int) : Expr := .lit ((n % (2 ^ 64)).toNat)
+
+private def signedImm32 (n : Int) : Expr :=
+  let low := n % 2^32
+  wordLit (if low ≥ 2^31 then low - 2^32 else low)
 
 def Offset.expr (o : Offset) : Expr :=
   .word .w64 .add o.base (wordLit o.disp)
@@ -175,23 +180,30 @@ private def alu (c : Cursor) (pc : Nat) (size : WordSize) (op : PacketAlu)
       return (c.bind dst (.packet off), .skip)
     | _ => none
 
-private def memory (c : Cursor) (pc width base r : Nat) (disp : Int) (load : Bool) :
+private inductive MemoryAccess where
+  | load (dst : Nat)
+  | store (value : Expr)
+
+private def memory (c : Cursor) (pc width base : Nat) (disp : Int) (access : MemoryAccess) :
     Option (Cursor × Action) := do
-  guard (base ≤ 10 && (if load then r < 10 else r ≤ 10) && [1,2,4,8].contains width)
+  guard (base ≤ 10 && [1,2,4,8].contains width)
+  if let .load dst := access then
+    guard (dst < 10)
   match c.regs base with
   | .context =>
-    guard (load && width == 4 && (disp == 0 || disp == 4))
-    return (c.bind r (if disp == 0 then .packet {} else .packetEnd), .skip)
+    let .load dst := access | none
+    guard (width == 4 && (disp == 0 || disp == 4))
+    return (c.bind dst (if disp == 0 then .packet {} else .packetEnd), .skip)
   | .frame =>
     let slot := (-disp).toNat
     guard ((width == 4 || width == 8) && width ≤ slot && slot ≤ 512 && slot % width == 0)
     let size := if width == 4 then WordSize.w32 else .w64
-    if load then
+    match access with
+    | .load dst =>
       let some stored := c.slots.find? (fun x => x.depth == slot) | none
       guard (width ≤ stored.width)
-      return c.scalar pc r (.narrow size stored.value)
-    else
-      let .scalar e := c.regs r | none
+      return c.scalar pc dst (.narrow size stored.value)
+    | .store e =>
       let others := c.slots.filter (fun x => x.depth != slot)
       guard (others.all fun x => x.depth ≤ slot - width || slot ≤ x.depth - x.width)
       return ({ c with slots := ⟨slot, width, .narrow size e⟩ :: others }, .skip)
@@ -199,11 +211,9 @@ private def memory (c : Cursor) (pc width base r : Nat) (disp : Int) (load : Boo
     let off := { o with disp := o.disp + disp }
     let ok := c.bound == some { off with disp := off.disp + width }
     let next := { c with bound := none }
-    if load then
-      return (next.bind r (.scalar (.reg pc)), .load pc off.expr width ok)
-    else
-      let .scalar e := c.regs r | none
-      return (next, .store off.expr width e ok)
+    match access with
+    | .load dst => return (next.bind dst (.scalar (.reg pc)), .load pc off.expr width ok)
+    | .store e => return (next, .store off.expr width e ok)
   | _ => none
 
 inductive Condition where
@@ -220,10 +230,7 @@ private def branch (c : Cursor) (size : WordSize) (cmp : PacketCmp) (left : Nat)
     (right : PacketArg) (target : Nat) : Option Successor := do
   let rhs := match right with
     | .reg r => c.regs r
-    | .imm n =>
-      -- JMP immediates are signed 32-bit fields, extended before comparison.
-      let low := n % 2^32
-      .scalar (wordLit (if low ≥ 2^31 then low - 2^32 else low))
+    | .imm n => .scalar (signedImm32 n)
   match c.regs left, rhs with
   | .scalar x, .scalar y =>
     return .branch (.scalar cmp (.narrow size x) (.narrow size y)) c c target true
@@ -238,8 +245,13 @@ private def branch (c : Cursor) (size : WordSize) (cmp : PacketCmp) (left : Nat)
 private def step (c : Cursor) (i : PacketInstr) : Option Successor :=
   match i.op with
   | .alu size op dst src => (alu c i.pc size op dst src).map (fun (n,a) => .next n a)
-  | .load w dst base d => (memory c i.pc w base dst d true).map (fun (n,a) => .next n a)
-  | .store w base d src => (memory c i.pc w base src d false).map (fun (n,a) => .next n a)
+  | .load w dst base d => (memory c i.pc w base d (.load dst)).map (fun (n,a) => .next n a)
+  | .store w base d src => do
+    guard (src ≤ 10)
+    let .scalar e := c.regs src | none
+    (memory c i.pc w base d (.store e)).map (fun (n,a) => .next n a)
+  | .storeImm w base d imm =>
+    (memory c i.pc w base d (.store (signedImm32 imm))).map (fun (n,a) => .next n a)
   | .guardGt l r t => branch c .w64 .gt l (.reg r) t
   | .branch size cmp l r t => branch c size cmp l r t
   | .jump t => some (.jump t)
