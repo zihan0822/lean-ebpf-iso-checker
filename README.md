@@ -22,6 +22,8 @@ For packet fixtures, Python decodes disassembly into `Program.packetCode`. Each 
 
 Packet programs support forward conditional jumps, unconditional jumps, shared tails, and multiple exits. Targets must be later instruction boundaries. Scalar comparisons support equality and unsigned ordering at 32 or 64 bits. A known condition selects one successor. For an unknown condition, the summarizer follows both successors with separate register, stack, and bounds facts and concatenates the access summaries. A reachable unsupported operation yields an unknown verdict. Many successive unknown branches can require exponentially many paths.
 
+Scalar operations support 32-bit and 64-bit `ADD`, `SUB`, `MUL`, `AND`, `OR`, `XOR`, `LSH`, and logical `RSH` with register or immediate operands. Shift counts use the low 5 or 6 bits respectively. Packet pointers allow only 64-bit addition and subtraction of scalars. A mask on an unknown scalar still yields an unknown value.
+
 Packet loads and stores support widths of 1, 2, 4, and 8 bytes. Stores take a scalar register or an immediate. An immediate is a signed 32-bit field, sign-extended for an 8-byte store and truncated to the store size for narrower stores. The frame supports aligned 4- and 8-byte scalar stores and reloads.
 
 Packet bounds comparisons can jump on either success or failure. Only the in-bounds edge establishes the checked end offset. A packet access consumes an exact matching bound, including for symbolic offsets. The concrete trace follows the actual packet length and scalar values. In the `branches/` fixture, an input byte selects offset 3 or 5. The shared load is analyzed with each value, so the summary records reads at bytes 0, 3, and 5.

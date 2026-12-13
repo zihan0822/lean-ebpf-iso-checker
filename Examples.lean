@@ -61,6 +61,16 @@ example : symEval {} (.word .w64 .add (.lit (2^64 - 1)) (.lit 1)) = some 0 := by
 example : symEval {} (.word .w32 .sub (.lit 0) (.lit 1)) = some (2^32 - 1) := by decide
 example : symEval {} (.word .w32 .add (.lit (2^32 - 1)) (.lit 1)) = some 0 := by decide
 
+-- The IPv4 header length is the low nibble of the first byte, in 4-byte units.
+def afterIPv4Header : Program :=
+  .packetLoad 0 (.lit 0) 1
+    (.packetLoad 1 (.word .w32 .lsh (.word .w32 .band (.reg 0) (.lit 15)) (.lit 2)) 1 .exit)
+
+example : trace (input (0x45 :: List.replicate 20 0)) afterIPv4Header =
+    [⟨.read, .packetByte 0⟩, ⟨.read, .packetByte 20⟩] := by decide
+example : summarize {} afterIPv4Header =
+    some [(.read, .packet (some 0)), (.read, .packet none)] := by decide
+
 -- An offset derived from an unconstrained scalar can overlap any packet byte.
 example : checkIsolation (.packetLoad 1 (.word .w32 .add (.reg 4) (.lit 4)) 1 .exit)
     storeHeader = .possibleConflict := by decide

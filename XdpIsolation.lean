@@ -19,11 +19,13 @@ structure Event where
 inductive WordSize where | w32 | w64
   deriving DecidableEq, Repr
 
-def WordSize.modulus : WordSize → Nat
-  | .w32 => 2^32
-  | .w64 => 2^64
+def WordSize.bits : WordSize → Nat
+  | .w32 => 32
+  | .w64 => 64
 
-inductive WordOp where | add | sub
+def WordSize.modulus (size : WordSize) : Nat := 2 ^ size.bits
+
+inductive WordOp where | add | sub | mul | band | bor | xor | lsh | rsh
   deriving DecidableEq, Repr
 
 def WordOp.apply (op : WordOp) (size : WordSize) (x y : Nat) : Nat :=
@@ -31,6 +33,12 @@ def WordOp.apply (op : WordOp) (size : WordSize) (x y : Nat) : Nat :=
   match op with
   | .add => (x + y) % m
   | .sub => (x + m - y % m) % m
+  | .mul => (x * y) % m
+  | .band => (x &&& y) % m
+  | .bor => (x ||| y) % m
+  | .xor => (x ^^^ y) % m
+  | .lsh => (x <<< (y % size.bits)) % m
+  | .rsh => (x % m) >>> (y % size.bits)
 
 inductive Expr where
   | lit (n : Nat)
@@ -45,8 +53,18 @@ inductive PacketArg where
   | imm (n : Int)
   deriving Repr
 
-inductive PacketAlu where | mov | add | sub
+inductive PacketAlu where | mov | binary (op : WordOp)
   deriving DecidableEq, Repr
+
+-- Keep the existing instruction syntax for decoded programs.
+abbrev PacketAlu.add := PacketAlu.binary .add
+abbrev PacketAlu.sub := PacketAlu.binary .sub
+abbrev PacketAlu.mul := PacketAlu.binary .mul
+abbrev PacketAlu.band := PacketAlu.binary .band
+abbrev PacketAlu.bor := PacketAlu.binary .bor
+abbrev PacketAlu.xor := PacketAlu.binary .xor
+abbrev PacketAlu.lsh := PacketAlu.binary .lsh
+abbrev PacketAlu.rsh := PacketAlu.binary .rsh
 
 inductive PacketCmp where | eq | ne | lt | le | gt | ge
   deriving DecidableEq, Repr
@@ -116,9 +134,11 @@ structure Offset where
 
 private def wordLit (n : Int) : Expr := .lit ((n % (2 ^ 64)).toNat)
 
-private def signedImm32 (n : Int) : Expr :=
+private def signed32 (n : Int) : Int :=
   let low := n % 2^32
-  wordLit (if low ≥ 2^31 then low - 2^32 else low)
+  if low ≥ 2^31 then low - 2^32 else low
+
+private def signedImm32 (n : Int) : Expr := wordLit (signed32 n)
 
 def Offset.expr (o : Offset) : Expr :=
   .word .w64 .add o.base (wordLit o.disp)
@@ -159,23 +179,25 @@ private def alu (c : Cursor) (pc : Nat) (size : WordSize) (op : PacketAlu)
     | .reg r => do
       guard (r ≤ 10)
       pure (c.regs r)
-    | .imm n => pure (.scalar (wordLit n))
-  if op == .mov then
+    | .imm n => pure (.scalar (if op == .mov then wordLit n else signedImm32 n))
+  match op with
+  | .mov =>
     match arg with
     | .uninit => none
     | .scalar e => return c.scalar pc dst (.narrow size e)
     | ptr => do
       guard (size == .w64)
       return (c.bind dst ptr, .skip)
-  else
+  | .binary kind =>
     let .scalar rhs := arg | none
-    let kind := if op == .add then WordOp.add else .sub
     match c.regs dst with
     | .scalar lhs => return c.scalar pc dst (.word size kind lhs rhs)
     | .packet o =>
-      guard (size == .w64)
+      guard (size == .w64 && (kind == .add || kind == .sub))
       let off := match src with
-        | .imm n => { o with disp := o.disp + (if op == .add then n else -n) }
+        | .imm n =>
+          let delta := signed32 n
+          { o with disp := o.disp + (if kind == .add then delta else -delta) }
         | .reg _ => { base := .word .w64 kind o.expr rhs, disp := 0 : Offset }
       return (c.bind dst (.packet off), .skip)
     | _ => none

@@ -4,6 +4,9 @@ import re
 REG = r"[rw](?:10|[0-9])"
 IMM = r"-?(?:0x[0-9a-f]+|[0-9]+)"
 ARG = rf"(?:{REG}|{IMM})"
+ALU = {"=": "mov", "+=": "add", "-=": "sub", "*=": "mul", "&=": "band",
+       "|=": "bor", "^=": "xor", "<<=": "lsh", ">>=": "rsh"}
+ALU_OP = "|".join(map(re.escape, ALU))
 MEM = rf"\*\(u(8|16|32|64) \*\)\((r(?:10|[0-9])) ([+-]) ({IMM})\)"
 
 
@@ -49,12 +52,12 @@ class PacketTranslator:
             if re.fullmatch(REG, src):
                 return f".store {address} {register(src)}"
             return f".storeImm {address} ({int(src, 0)})"
-        alu = re.fullmatch(rf"({REG}) (=|\+=|-=) ({ARG})", op)
+        alu = re.fullmatch(rf"({REG}) ({ALU_OP}) ({ARG})", op)
         wide = re.fullmatch(rf"(r[0-9]) = ({IMM}) ll", op)
         if alu or wide:
             dst, operator, src = alu.groups() if alu else (wide[1], "=", wide[2])
             size, arg = self.operands(pc, dst, src)
-            kind = {"=": "mov", "+=": "add", "-=": "sub"}[operator]
+            kind = ALU[operator]
             return f".alu .{size} .{kind} {register(dst)} ({arg})"
         raise ValueError(f"{self.name} instruction {pc} ({op}): unsupported instruction")
 

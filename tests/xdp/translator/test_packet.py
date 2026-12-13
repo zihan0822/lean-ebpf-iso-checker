@@ -171,7 +171,40 @@ example : checkIsolation fixture (.packetLoad 0 (.lit {11 + width}) 1 .exit) =
 
     def test_unsupported_opcode(self):
         with self.assertRaisesRegex(ValueError, "instruction 4"):
-            PacketTranslator("bad", list(enumerate(self.prefix + ["r3 *= 2"]))).translate()
+            PacketTranslator("bad", list(enumerate(self.prefix + ["r3 /= 2"]))).translate()
+
+    def test_scalar_operations_compute_packet_offset(self):
+        for reg, bits in (("w", 32), ("r", 64)):
+            with self.subTest(bits=bits):
+                # 47 -> 15 -> 31 -> 12
+                self.assert_reads_byte_12([
+                    f"{reg}4 = 47", f"{reg}4 &= 15", f"{reg}5 = 16",
+                    f"{reg}4 |= {reg}5", f"{reg}4 ^= 19", "r1 += r4",
+                ])
+                self.assert_reads_byte_12([
+                    f"{reg}4 = 8", f"{reg}5 = 3",
+                    f"{reg}4 *= {reg}5", f"{reg}4 <<= 1", f"{reg}5 = {bits + 2}",
+                    f"{reg}4 >>= {reg}5", "r1 += r4",
+                ])
+
+    def test_scalar_operation_widths(self):
+        cases = [
+            ("0x100000018", "w4 >>= 1"),
+            ("0x80000003", "w4 *= 4"),
+            ("0x8000000000000006", "r4 <<= 1"),
+            ("0xfffffffffffffff3", "r4 ^= 0xffffffff"),
+        ]
+        for initial, op in cases:
+            with self.subTest(op=op):
+                self.assert_reads_byte_12([f"r4 = {initial} ll", op, "r1 += r4"])
+
+    def test_scalar_operations_reject_pointers(self):
+        for op in ("&=", "|=", "^=", "<<=", ">>=", "*="):
+            with self.subTest(op=op):
+                self.reject(self.prefix, [f"r3 {op} 1"])
+        self.reject(self.prefix, ["r4 = 3", "r4 *= r1"])
+        with self.assertRaisesRegex(ValueError, "mixed operand widths"):
+            PacketTranslator("bad", [(0, "w4 &= r5")]).translate()
 
     def test_scalar_used_as_pointer(self):
         self.reject(["w1 = 1"], [self.access])
