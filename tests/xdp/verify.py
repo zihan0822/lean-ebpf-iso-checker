@@ -8,6 +8,7 @@ from pathlib import Path
 from textwrap import indent
 
 from computed_offsets.check import dependency_checks
+from protocols.check import protocol_checks
 from translator.packet import PacketTranslator
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -16,6 +17,7 @@ BUILD = ROOT / ".lake/xdp"
 STORES = {"storeByte": (16, 1), "storeHalf": (18, 2),
           "storeWord": (20, 4), "storeDouble": (24, 8)}
 FIXTURES = {
+    "protocols": {"inspectVlan", "rewriteVlan", "inspectIPv4"},
     "scalar_ops": {"bitOffset", "shiftOffset", "copyHalf"},
     "immediate_stores": set(STORES),
     "packet_offsets": {"read12", "alsoRead12", "read13", "write12", "write13"},
@@ -145,6 +147,7 @@ def lean_suite(programs, extra_checks):
         "summarize {} branchRead = expectedReads [0,5,3] := by decide +kernel",
     ])
     lines.extend(instruction_checks(programs))
+    lines.extend(protocol_checks())
     lines.extend(extra_checks)
     # Independent expectations. Put the writer first in negative proofs.
     conflicts = {frozenset((reader, "write12")): ("write12", reader, ".packetByte 12")
@@ -152,6 +155,19 @@ def lean_suite(programs, extra_checks):
     conflicts[frozenset(("set0", "get0"))] = ("set0", "get0", ".mapEntry 0 0")
     for reader in ("read13", "copyHalf"):
         conflicts[frozenset((reader, "write13"))] = ("write13", reader, ".packetByte 13")
+    for reader in FIXTURES["protocols"]:
+        for writer, offset in [("write12", 12), ("write13", 13)]:
+            conflicts[frozenset((reader, writer))] = (writer, reader, f".packetByte {offset}")
+    for writer, reader, offset in [
+        ("rewriteVlan", "inspectVlan", 14),
+        ("rewriteVlan", "inspectIPv4", 14),
+        ("storeByte", "inspectVlan", 16),
+        ("storeWord", "inspectIPv4", 23),
+    ]:
+        conflicts[frozenset((reader, writer))] = (writer, reader, f".packetByte {offset}")
+    # Isolated quantifies over the two inputs independently.
+    witnesses = {"inspectVlan": "vlanFrame 100", "rewriteVlan": "vlanFrame 100",
+                 "inspectIPv4": "ipFrame 0x45 17", "storeByte": "longPacket", "storeWord": "longPacket"}
     for p, q in itertools.combinations(sorted(programs), 2):
         conflict = conflicts.get(frozenset((p, q)))
         if conflict:
@@ -159,7 +175,8 @@ def lean_suite(programs, extra_checks):
             lines.extend([f"example : checkIsolation {p} {q} = .possibleConflict := by decide +kernel",
                           f"example : ¬ Isolated {writer} {reader} := by",
                           "  intro h", f"  exact h.1 ({loc})",
-                          "    ⟨witness, rfl, by decide +kernel⟩ ⟨witness, rfl, by decide +kernel⟩"])
+                          f"    ⟨{witnesses.get(writer, 'witness')}, rfl, by decide +kernel⟩",
+                          f"    ⟨{witnesses.get(reader, 'witness')}, rfl, by decide +kernel⟩"])
         else:
             lines.append(f"example : Isolated {p} {q} := checkIsolation_sound _ _ (by decide +kernel)")
         lines.append(f'#eval ("{p} / {q}", checkIsolation {p} {q})')
