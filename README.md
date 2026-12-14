@@ -1,8 +1,8 @@
 # Checking isolation property between XDP programs
 
 Two programs are **isolated** if every packet byte or map entry they can both
-access is read-only for both. If two programs are isolated, there is no dependency between them. 
-They can be installed in arbitrary order in the XDP filter chain. 
+access is read-only for both. Isolation between a pair of ebpf programs implies no dependency between them,
+thus they can be installed in any arbitrary order in the XDP filter chain. 
 
 ## From C to Lean
 
@@ -26,8 +26,6 @@ Reads and writes of A         Reads and writes of B
     └──────────────┬──────────────┘
                    ▼
              checkIsolation
-                   │
-       verified / possibleConflict / unknown
 ```
 
 ## How the checker works
@@ -50,7 +48,7 @@ The main idea of the symbolic execution is to introduce a context that maps each
 
 | State | How Lean models it |
 | --- | --- |
-| Registers and stack | Lean tracks scalar values, pointer kinds, and aligned stack spills and reloads. |
+| Registers and stack | Lean tracks scalar values, pointer kinds |
 | Packet | A list of bytes. A two-byte store at offset 12 writes both byte 12 and byte 13. |
 | Maps | Each shared location is a map ID and a key. |
 
@@ -73,8 +71,6 @@ neither program can write a location the other reads or writes.
 - **Packets** are tracked by byte so a two-byte write at offset 12 conflicts
   with a read at offset 13.
 - **Maps** are tracked by map ID and key so different entries stay separate.
-  A lookup counts as a read even on a miss because an insertion could change
-  the result.
 - **Unknown values** must cover all inputs. We follow both branches when a
   condition is unknown. An unknown offset may touch any packet byte, and an
   unknown key may touch any entry in its map.
