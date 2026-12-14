@@ -12,7 +12,12 @@ from translator.packet import PacketTranslator
 
 ROOT = Path(__file__).resolve().parents[2]
 BUILD = ROOT / ".lake/xdp"
+# Expected byte offsets and widths, independent of the generated instructions.
+STORES = {"storeByte": (16, 1), "storeHalf": (18, 2),
+          "storeWord": (20, 4), "storeDouble": (24, 8)}
 FIXTURES = {
+    "scalar_ops": {"bitOffset", "shiftOffset", "copyHalf"},
+    "immediate_stores": set(STORES),
     "packet_offsets": {"read12", "alsoRead12", "read13", "write12", "write13"},
     "computed_offsets": {"computed12"},
     "branches": {"branchRead"},
@@ -92,6 +97,36 @@ def lean_definition(name, model):
     return f"def {name} : Program :=\n" + indent(model, "  ")
 
 
+def instruction_checks(programs):
+    # Fail if optimization removes an instruction even when the offset stays the same.
+    required = {
+        "bitOffset": [f".alu .w32 .{op} " for op in ("band", "bor", "xor")],
+        "shiftOffset": [f".alu .w64 .{op} " for op in ("mul", "lsh", "rsh")],
+        "copyHalf": [".load 2 ", ".store 2 "],
+    }
+    for name, (_, width) in STORES.items():
+        required[name] = [f".storeImm {width} "]
+    for name, instructions in required.items():
+        for instruction in instructions:
+            if instruction not in programs[name]:
+                raise ValueError(f"{name}: missing expected instruction {instruction.strip()}")
+
+    checks = ["def longPacket : State := { witness with packet := List.replicate 34 0 }",
+              "example : trace witness copyHalf = bytes .read 12 2 := by decide +kernel",
+              "example : trace longPacket copyHalf = bytes .read 12 2 ++ bytes .write 32 2 := by decide +kernel",
+              "example : summarize {} copyHalf = some (packetRegions .read (some 12) 2 ++ "
+              "packetRegions .write (some 32) 2) := by decide +kernel"]
+    for name in ("bitOffset", "shiftOffset"):
+        checks.extend([f"example : trace witness {name} = bytes .read 12 1 := by decide +kernel",
+                       f"example : summarize {{}} {name} = expectedReads [12] := by decide +kernel"])
+    for name, (offset, width) in STORES.items():
+        checks.extend([f"example : trace witness {name} = [] := by decide +kernel",
+                       f"example : trace longPacket {name} = bytes .write {offset} {width} := by decide +kernel",
+                       f"example : summarize {{}} {name} = "
+                       f"some (packetRegions .write (some {offset}) {width}) := by decide +kernel"])
+    return checks
+
+
 def lean_suite(programs, extra_checks):
     lines = ["import XdpIsolation", "open Xdp", "namespace CompiledFixtures"]
     for name, model in programs.items():
@@ -102,29 +137,31 @@ def lean_suite(programs, extra_checks):
     lines.extend([
         "def branchInput (tag : UInt8) : State := { witness with packet := tag :: List.replicate 5 0 }",
         "def branchReads (offset : Nat) : List Event := [⟨.read, .packetByte 0⟩, ⟨.read, .packetByte offset⟩]",
-        "example : trace (branchInput 7) branchRead = branchReads 3 := by decide",
-        "example : trace (branchInput 0) branchRead = branchReads 5 := by decide",
+        "example : trace (branchInput 7) branchRead = branchReads 3 := by decide +kernel",
+        "example : trace (branchInput 0) branchRead = branchReads 5 := by decide +kernel",
         "def expectedReads (offsets : List Nat) : Option Summary := "
         "some (offsets.map fun n => (.read, .packet (some n)))",
         "example : summarize {} branchRead = expectedReads [0,3,5] ∨ "
-        "summarize {} branchRead = expectedReads [0,5,3] := by decide",
+        "summarize {} branchRead = expectedReads [0,5,3] := by decide +kernel",
     ])
+    lines.extend(instruction_checks(programs))
     lines.extend(extra_checks)
     # Independent expectations. Put the writer first in negative proofs.
     conflicts = {frozenset((reader, "write12")): ("write12", reader, ".packetByte 12")
-                 for reader in ("read12", "alsoRead12", "computed12")}
+                 for reader in ("read12", "alsoRead12", "computed12", "bitOffset", "shiftOffset", "copyHalf")}
     conflicts[frozenset(("set0", "get0"))] = ("set0", "get0", ".mapEntry 0 0")
-    conflicts[frozenset(("read13", "write13"))] = ("write13", "read13", ".packetByte 13")
+    for reader in ("read13", "copyHalf"):
+        conflicts[frozenset((reader, "write13"))] = ("write13", reader, ".packetByte 13")
     for p, q in itertools.combinations(sorted(programs), 2):
         conflict = conflicts.get(frozenset((p, q)))
         if conflict:
             writer, reader, loc = conflict
-            lines.extend([f"example : checkIsolation {p} {q} = .possibleConflict := by decide",
+            lines.extend([f"example : checkIsolation {p} {q} = .possibleConflict := by decide +kernel",
                           f"example : ¬ Isolated {writer} {reader} := by",
                           "  intro h", f"  exact h.1 ({loc})",
-                          "    ⟨witness, rfl, by decide⟩ ⟨witness, rfl, by decide⟩"])
+                          "    ⟨witness, rfl, by decide +kernel⟩ ⟨witness, rfl, by decide +kernel⟩"])
         else:
-            lines.append(f"example : Isolated {p} {q} := checkIsolation_sound _ _ (by decide)")
+            lines.append(f"example : Isolated {p} {q} := checkIsolation_sound _ _ (by decide +kernel)")
         lines.append(f'#eval ("{p} / {q}", checkIsolation {p} {q})')
     return "\n".join(lines + ["end CompiledFixtures", ""])
 
@@ -136,7 +173,8 @@ def compile_fixture(behavior):
     ir, obj = target / "programs.ll", target / "programs.o"
     subprocess.run([os.getenv("CLANG", "clang"), "-target", "bpfel", "-O2", "-g", "-S",
                     "-emit-llvm", source, "-o", ir], check=True)
-    subprocess.run([llvm_tool("llc"), "-mcpu=v3", "-filetype=obj", ir, "-o", obj], check=True)
+    cpu = "v4" if behavior == "immediate_stores" else "v3"
+    subprocess.run([llvm_tool("llc"), f"-mcpu={cpu}", "-filetype=obj", ir, "-o", obj], check=True)
     dump = subprocess.check_output([llvm_tool("llvm-objdump"), "-dr", "--no-show-raw-insn", obj],
                                    text=True)
     obj.with_suffix(".dis").write_text(dump)
